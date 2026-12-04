@@ -1,166 +1,218 @@
-# Analyzing GridDB Cloud Time-Series Data with an LLM on Azure AI Foundry
+# Using the GridDB MCP Server with GridDB Cloud
 
-In this post we'll wire up an LLM running on Azure AI Foundry to time-series data living in GridDB Cloud, and have it do what a data analyst does on a first pass: describe the trends, flag anything that looks off, and give a rough sense of where things are headed. We wanted to keep it simple, so this article will focus solely on bucketed sensor readings in, plain-English analysis out.
+## Introduction
 
-GridDB Cloud exposes a Web API, so the script pulls readings over HTTPS with a single SQL statement, formats them as text, and hands them to the model. There's no driver to install and nothing to configure on the read side. If you can make an HTTP request, you can do this.
+In this article, we will be connecting the brand new official GridDB MCP server to a GridDB Cloud instance so that an AI agent can query your data directly. This is actually our third go at putting an LLM in front of GridDB. We previously used Azure AI Foundry to analyze GridDB Cloud data pulled via the Web API, and after that we got GridDB working inside of Chat2DB with a local model. Those can be found here:
 
-We'll cover:
+TODO: links to the Foundry and Chat2DB posts
 
-1. Setting up a Foundry project and a serverless model deployment
-2. Pulling bucketed data from GridDB Cloud through the Web API
-3. The analysis script
-4. A small web UI on top of it
-5. The dataset we ran it against
-6. What the model actually found
+This time around, the model can explore the schema, write its own SQL, run it against GridDB Cloud, and read back the results, all from inside of VS Code or Claude Code. We will go over the setup (which has a couple of quirks for GridDB Cloud), run some queries, look at where the model trips up on GridDB's SQL dialect, and then fix that with a small agent skill.
 
-![block diagram](data-flow.png)
+## What is MCP?
 
-## Setting up Azure AI Foundry
+MCP (Model Context Protocol) is an open standard for giving AI agents tools to use. An MCP server runs on your machine and advertises a list of tools, and any MCP client (VS Code with Copilot, Claude Code, Claude Desktop, Cursor, etc) can launch it and let its model call those tools. The model never writes any connection code itself; it just picks a tool, fills in the arguments, and reads what comes back.
 
-Create a Foundry project (ours is called `griddb-llm`) and deploy a model. We ended up on `gpt-5.4-nano` as a serverless deployment.
+The [GridDB MCP server](https://github.com/griddb/mcp_server) is a small Python program that talks to GridDB through the JDBC driver. Out of the box, it gives the model three read-only tools:
 
-One thing worth knowing before you start: model availability depends on quota, and quota is regional. When we first tried to deploy the larger GPT models, the Azure OpenAI resource had no Global Standard capacity in any region, and the one deployment that did succeed came through as Global Batch, which can't serve live requests. Serverless deployments sidestep that. They're pay-per-token and don't draw from your regional quota, so if you hit the same wall, that's the route.
+- `list_tables`: lists every table in the database
+- `describe_table`: returns a table's columns and their types
+- `read_query`: runs a `SELECT` statement and returns the rows
 
-Once deployed, grab three things from the project's overview page:
+There is also an `optional/server.py` which adds `write_query` and `create_table`.
 
-- The endpoint. For serverless it looks like `https://<resource>.services.ai.azure.com/openai/v1`
-- An API key
-- The deployment name
+NOTE: once you swap in the optional server, the agent can change and delete your data. I would keep that one far away from anything you care about.
 
-Serverless deployments speak the OpenAI-compatible API, so the standard `openai` Python client works unchanged. You just point `base_url` at the Foundry endpoint:
+So when you ask something like "which hour had the highest CO reading?", the model writes the SQL, the server runs it against GridDB Cloud, and the model explains the rows it gets back. Pretty cool!
 
-```python
-import os
-from openai import OpenAI
+## Prereqs
 
-client = OpenAI(
-    base_url=os.environ["FOUNDRY_ENDPOINT"],
-    api_key=os.environ["FOUNDRY_KEY"],
-)
+To follow along, you will need:
+
+1. A GridDB Cloud instance, with a database user and your IP address added to the allowlist in the portal
+2. Python 3.12 and [uv](https://docs.astral.sh/uv/)
+3. A JDK (the server starts up a JVM to load the JDBC driver)
+4. VS Code with GitHub Copilot, or Claude Code (or both!)
+
+## Setting Up the MCP Server for GridDB Cloud
+
+First, clone the repo and install its dependencies:
+
+```bash
+git clone https://github.com/griddb/mcp_server
+cd mcp_server
+uv sync --frozen --no-dev
 ```
 
-That's the entire Foundry integration. Everything else is prompt design.
+If you were connecting to a local GridDB CE instance, the README would have you grab the JDBC driver from Maven and you'd be off to the races. GridDB Cloud needs a little more work.
 
-## Pulling data from GridDB Cloud via the Web API
+### Grabbing the GridDB Cloud JDBC Jars
 
-GridDB Cloud's Web API accepts SQL over HTTPS. You POST a JSON array of statements to the `sql/select` endpoint with basic auth and get JSON back. Here's the query we use, with time bucketing done server-side:
+To connect to GridDB Cloud, the Maven jar alone won't cut it. You will need three jars from the GridDB Cloud download: `gridstore.jar`, `gridstore-jdbc.jar` (the Cloud version), and `gridstore-advanced.jar`. Copy all three into the root of the `mcp_server` folder.
+
+You can download from the GridDB Cloud support page.
+
+The server hardcodes a single jar onto the JVM's classpath, so we need to change one line in `src/mcp_server_griddb/server.py`:
+
+```python
+jpype.startJVM(classpath=["./gridstore.jar", "./gridstore-jdbc.jar", "./gridstore-advanced.jar"])
+```
+
+Those paths are relative, which means the server needs to be started from inside of the `mcp_server` folder. Keep that in mind for the client configs below.
+
+### The Connection URL
+
+GridDB Cloud connects over its public route, and the JDBC URL looks like this:
+
+```text
+jdbc:gs:///<cluster name>/<database>?notificationProvider=<URL-encoded provider URL>&sslMode=PREFERRED&connectionRoute=PUBLIC
+```
+
+You can find your cluster name and notification provider URL in the GridDB Cloud portal. The provider URL needs to be URL-encoded, and the user and password are your GridDB Cloud database user's.
+
+NOTE: the notification provider URL has a signature baked into it, so treat it like a password and don't commit it anywhere.
+
+### VS Code (GitHub Copilot)
+
+For VS Code, add the server to your `mcp.json`:
+
+```json
+{
+  "servers": {
+    "griddb": {
+      "command": "uv",
+      "args": ["run", "mcp-server-griddb",
+               "--url", "<your Cloud JDBC URL>",
+               "--user", "<db user>", "--password", "<db password>"],
+      "cwd": "/home/you/mcp_server",
+      "env": { "JAVA_HOME": "/path/to/your/jdk" }
+    }
+  }
+}
+```
+
+The `cwd` is what takes care of those relative jar paths. The `JAVA_HOME` is there because VS Code doesn't necessarily inherit your shell's environment, and without Java the server just fails quietly. When that happened to me, Copilot actually noticed the tool was broken and started writing its own Python scripts in the terminal to query the database instead. Impressive, but not MCP at all!
+
+![Copilot writing its own MCP client in Python after the server failed to start](images/python-workaround.png)
+
+Once that's saved, open up Copilot Chat, switch it to **Agent** mode, and the griddb tools will show up under the tools icon next to the model picker.
+
+![Copilot Chat in Agent mode](images/copilot-agent.png)
+
+### Claude Code
+
+For Claude Code, it's just one command, run from inside of the `mcp_server` folder:
+
+```bash
+claude mcp add griddb -- uv --directory . run mcp-server-griddb \
+  --url '<your Cloud JDBC URL>' --user '<db user>' --password '<db password>'
+```
+
+Small note, make sure to wrap the URL in quotes since it has `&` characters in it. Then start `claude` in that same folder and run `/mcp` to confirm the server is connected.
+
+![The griddb server's list_tables tool in Claude Code's /mcp menu](images/claude-code-mcp.png)
+
+## Querying GridDB Cloud
+
+Now for the fun part. Let's ask some questions about the data and see how it does.
+
+First up, a couple of questions about our CPU metrics and air quality tables:
+
+> What's the hourly average of cpuMetrics over the last day of data? Any spikes? Which aqdata readings were worst for air quality, and when?
+
+![Answer about cpuMetrics and aqdata](images/cpu-aq-answer.png)
+
+Not bad! It even pointed out that the CPU table only had 25 samples, all within the same hour, so the "hourly average" was really just a partial hour. Next, let's try something a little more involved on our IoT `device` table:
+
+> Find any readings where CO or smoke spiked well above normal. When did they happen and how long did they last? Are there gaps in the data, periods where the sensor stopped reporting?
+
+![Answer about CO and smoke spikes and reporting gaps](images/spike-answer.png)
+
+Cool! It picked a reasonable outlier rule (anything more than two standard deviations above the average), found the cluster of spikes on July 12, and figured out the sensor reports about every 28 minutes with no real gaps.
+
+One tip: you can expand any of the tool calls in the chat to see the exact SQL the model sent to GridDB Cloud. That is the easiest way to double check that it isn't just making the numbers up.
+
+![The expanded steps, showing the read_query calls](images/spike-steps.png)
+
+## Where Things Go Wrong: GridDB's SQL Dialect
+
+Simple questions worked great, but time-bucketed questions are where the model started to struggle. The model knows generic SQL really well, but it doesn't know GridDB's flavor of SQL, so it guesses. Here's the question I asked:
+
+> Using only the griddb tools (no terminal), give me the hourly average CO and smoke for July 12, and flag any hour more than double the overall average.
+
+The "no terminal" part is there because, without it, Copilot would happily pull every single row and do the math itself in Python scripts. The answer was right, but GridDB was just being used as a glorified row fetcher.
+
+![Copilot asking to run a Python script in the terminal](images/run-in-terminal.png)
+
+With the restriction in place, the model's first few attempts all failed because it was writing SQL from other databases:
+
+- `EXTRACT(HOUR FROM ts)` is Postgres syntax. GridDB uses `EXTRACT(HOUR, ts)`
+- `HOUR(ts)` is MySQL. It doesn't exist in GridDB
+- `TIMESTAMP('2020-07-12 00:00:00')` fails because GridDB wants the ISO format with a `T`: `TIMESTAMP('2020-07-12T00:00:00Z')`
+
+![The failing read_query calls](images/dialect-errors.png)
+
+It did eventually figure it out, but only by brute force: one `SELECT` per hour, glued together with `UNION ALL`, over about ten tool calls. GridDB actually has a clause built for exactly this, which the model never found:
 
 ```sql
-SELECT ts,
-       AVG(temp) AS temp_avg, MIN(temp) AS temp_min, MAX(temp) AS temp_max,
-       AVG(scfm) AS scfm_avg, MIN(scfm) AS scfm_min, MAX(scfm) AS scfm_max,
-       AVG(gpm) AS gpm_avg,
-       AVG(ambient) AS ambient_avg, MIN(ambient) AS ambient_min, MAX(ambient) AS ambient_max
-FROM actual_reading_2
-WHERE ts >= TIMESTAMP('2026-08-24T00:00:00.000Z')
-  AND ts <= TIMESTAMP('2026-08-27T00:00:00.000Z')
-GROUP BY RANGE(ts) EVERY (5, MINUTE)
+SELECT ts, AVG(co), AVG(smoke)
+FROM device
+WHERE ts >= TIMESTAMP('2020-07-12T00:00:00Z')
+  AND ts <  TIMESTAMP('2020-07-13T00:00:00Z')
+GROUP BY RANGE(ts) EVERY(1, HOUR)
 ```
 
-`GROUP BY RANGE(ts) EVERY (5, MINUTE)` is GridDB's time-bucketing clause. It collapses raw 10-second readings into 5-minute buckets, which matters for two reasons. A three-day window at 10-second resolution is about 26,000 rows, far more than you want in a prompt. And the min/max columns give the model intra-bucket spread, so it can tell the difference between a metric that's steady and one that's swinging inside each bucket but averaging out flat.
+![The brute-forced UNION ALL query and the final answer](images/brute-force.png)
 
-The request itself:
+There is also a quieter issue with timezones. GridDB stores timestamps in UTC, but the MCP server hands them back converted to the local time of whatever machine it's running on, with no offset attached. In my case the model noticed that the results were off by a few hours and adjusted on its own, but this is the kind of thing that can silently give you wrong answers.
 
-```python
-import requests
+## Teaching the Model GridDB with a Skill
 
-r = requests.post(
-    f"{GRIDDB_BASE}/dbs/{DB}/sql/select",
-    auth=(os.environ["GRIDDB_USER"], os.environ["GRIDDB_PASS"]),
-    headers={
-        "Content-Type": "application/json",
-        "User-Agent": "curl/8.5.0",
-    },
-    json=[{"stmt": query}],
-    timeout=60,
-)
+So how do we fix this? The obvious answer is to just paste GridDB's SQL reference into the chat and call it a day. That technically works, but the reference is over 4,000 lines long, and everything in the chat's context gets sent along with every single request to the model. You end up paying for the whole manual on every turn, and the useful bits get buried in stuff the model doesn't need.
+
+A much nicer option is an agent skill. A skill is just a `SKILL.md` file with a name, a one-line description, and some instructions. The agent only looks at the description until a task actually matches it, and only then does it load the rest. So I put together a GridDB SQL skill of about 200 lines that only covers the things models tend to get wrong:
+
+- Timestamps need the ISO format with a `T`, and you can't compare a timestamp against a plain string
+- The GridDB versions of common functions: `EXTRACT(HOUR, ts)`, `TIMESTAMP_TRUNC(HOUR, ts)`, `TIMESTAMP_ADD(DAY, ts, -7)`, `STRFTIME`
+- `GROUP BY RANGE(ts) EVERY(n, unit)` as the go-to for time buckets, along with its rules
+- `GROUP BY` only takes column names or aliases, and there's no `WITH` clause
+- Only one window function per `SELECT`, and no `ROWS BETWEEN`
+- Ready-to-go patterns for outliers, IQR thresholds, and finding gaps in the data, all done in SQL
+- `CAST(ts AS STRING)` to get timestamps back in UTC
+
+I tested every rule against a live GridDB instance, and a couple of them surprised me. For example, the docs show `GROUP BY RANGE ts` without parentheses, but GridDB 5.9 rejects it. Another one: inside of a `GROUP BY RANGE` query, if you wrap the time column in a function, you get back some random row's timestamp instead of the start of the bucket.
+
+TODO: confirm the skill's examples on Cloud
+
+To install it, drop the folder into your skills directory. Claude Code reads `~/.claude/skills/`, and VS Code's Copilot agent [reads that same folder](https://code.visualstudio.com/docs/copilot/customization/agent-skills), along with `~/.copilot/skills/` and `.github/skills/` inside of a project:
+
+```text
+~/.claude/skills/griddb-sql/SKILL.md
 ```
 
-A few gotchas we hit:
+TODO: link to the skill file on GitHub
 
-The WAF in front of GridDB Cloud rejects the default `python-requests` user agent with a 403. Set `User-Agent` to something else. Any value works; we used curl's.
+With the skill installed, I asked the exact same hourly question again:
 
-Errors come back as a dict with an `errorMessage` key, while successful queries return a list. Check the shape before indexing into it.
+TODO: screenshot of the hourly question with the skill
 
-`RANGE` grouping tacks a trailing bucket with a null timestamp onto the results, which you'll want to drop.
+## How Does This Compare to Foundry and Chat2DB?
 
-The response has a `columns` array and a `results` array. We zip them into `name=value` pairs per row, one row per line. That's the text the model reads.
+Since this is our third attempt at this, let's take a quick look at how they all stack up.
 
-## The analysis script
+With **Azure AI Foundry**, the LLM never touched GridDB at all. Our own Python script pulled the data through the GridDB Cloud Web API, bucketed it, and handed it to the model for analysis. That works great for a fixed, repeatable analysis, but you can't really just ask it a new question.
 
-With the data fetched and formatted, the script is short. Fetch, format, prompt, print. The full file is about 150 lines and is linked at the end of the post. The part that matters is the prompt.
+With **Chat2DB**, the model did write its own SQL, but GridDB isn't supported out of the box, so we had to patch in our own driver entry. We also ran the model locally (gpt-oss:20b), and while it got most of our test questions right, it confidently got the time-bucketed one wrong.
 
-The system prompt sets the role and the boundaries:
+With the **MCP server**, the model gets direct access to GridDB Cloud over JDBC and works from whatever editor you already use. The big difference is that it can see its own errors and try again, which is how it eventually got to the right answer even without any GridDB knowledge.
 
-```
-You are an industrial data analyst reviewing water-boiler time-series
-data from GridDB. Give qualitative judgments only: trends, anomalies,
-and direction. Do not produce precise numeric forecasts. Say plainly
-where you lack system context.
-```
+TODO: final results for each
 
-The user prompt describes the columns, explains what min/max mean, includes the data, and asks for three things:
-
-1. **Trend.** What each metric is doing across the window, with any cycle or rate claims scaled to the actual bucket size.
-2. **Anomalies.** What looks abnormal. We tell it that a flat value might be a controlled setpoint rather than a fault, and ask it to say which it thinks it is. We also ask it to separately flag any metric with zero min/max spread across the entire window, since that usually means a placeholder or unwired sensor.
-3. **Outlook.** A brief qualitative expectation for the near term.
-
-The bucket size is a single constant used by both the query and the prompt text, so the model can never be told a granularity the query didn't actually produce. That sounds minor, but it's the kind of mismatch that quietly produces confident nonsense.
-
-We run with `temperature=0.2` and `max_completion_tokens=4096`. The token limit matters more than you'd think. Our first runs at 500 tokens truncated mid-sentence before reaching the anomalies section.
-
-## A small web UI on top of it
-
-The script is fine for a terminal, but it hardcodes one query and one question. To try different windows, different containers, or a different ask without editing Python, we put a thin web page in front of it.
-
-![GridDB analysis console](analysis-console.png)
-
-The page is two text boxes and a button. The left box is the SQL, which runs against GridDB Cloud exactly as the script does. The right box is the question, which becomes the user prompt. Hit Run analysis and the page first executes the query, then hands the rows plus your question to the model, and prints the reply in the results pane on the right.
-
-Nothing about the pipeline changes. The UI calls the same fetch and prompt functions as the script; it just takes the query and the question from the form instead of from constants. That means anything you learn in the console (a bucket size that works, a question phrasing that gets better anomaly reports) drops straight back into the script. The backend is [FRAMEWORK] and lives in the same repo.
-
-## The dataset
-
-The data comes from a simulated commercial water boiler: a 50-gallon tank with a modulating burner, feeding hot water to a building on a weekday shift schedule. Every 10 simulated seconds it publishes temperature, burner airflow (`scfm`), water draw (`gpm`), and ambient temperature into GridDB Cloud through a Kafka Connect sink.
-
-The sim has the structure a real plant would have. The setpoint drops to 175°F at 9pm and rises to 200°F at 5am. Demand ramps through the morning, spikes at lunch, and falls off after 7pm. Ambient follows a daily cycle with some weather drift on top.
-
-It also injects faults at random: a burner that partially loses combustion efficiency, a valve stuck open, a temperature sensor that stops updating, a burner that shuts off entirely, a thermostat that drifts upward. Each one gets logged with start and end timestamps to a file. That log is the answer key. The model never sees it.
-
-We ran the sim at 60x speed and generated seven weeks of data in a few hours of wall clock. For the analysis below, we used the first three days.
-
-## What the model found
-
-This is the interesting part. The model was given 865 rows of numbers, the column names, and the phrase "water boiler." No schedule, no fault types, no description of the plant. Here's some of what came back.
-
-On the daily cycle:
-
-> **00:00 to ~05:00:** Mostly stable around the low-to-mid 170s with small intra-bucket spread. **~05:00 to ~11:30:** Clear step-up to ~198 to 195°F band (temp_avg jumps sharply at ~05:00). **~21:00 to ~23:55:** Temperature falls back to ~173°F and stays there with small intra-bucket spread (consistent with a different operating mode).
-
-That's the night setback schedule, reconstructed from the data. It even pinned the 21:00 transition, which is exactly when the setpoint drops.
-
-On the lunch demand block:
-
-> **~11:30 to ~12:55:** scfm is pegged at 7000 (min/max both 7000 for long stretches). This is very likely saturation/limit behavior or a control/measurement ceiling, not normal cycling.
-
-Correct. That's the burner at maximum output trying to keep up with the peak draw. It's not a fault, and the model said so, calling it a limit rather than a failure.
-
-On the one thing that actually broke:
-
-> **~15:15 to ~15:30:** Temperature collapses dramatically (to ~155 then ~112 then ~97) while scfm goes 0. This looks like a shutdown / loss of heat input / major control event. Note: gpm remains nonzero during this period, so the system is still moving water but not heating effectively.
-
-The fault log has `burner_failure` from 15:14:20 to 15:28:10 on that day. The timestamps match to within a bucket, and the mechanism it described (burner off, water still flowing, tank dumping heat) is exactly what happened.
-
-It also flagged a single bucket at the very end of the window where `temp_avg`, `temp_min`, and `temp_max` were identical, and hedged that it might be a single-point artifact rather than a stuck sensor. Fair call with one data point.
-
-## What it didn't find
-
-The three-day window had nine injected faults. The model caught one burner failure and missed the rest: two more burner failures, a 43-minute sensor flatline, a thermostat drift, two stuck valves, and a burner derate. There were also a few scheduled maintenance events, which the model didn't call out either.
-
-Some of those are genuinely hard to see from a single series. A burner derate shows up as the boiler working a bit harder than it should for the same output, which you can't spot without knowing what "should" looks like. A stuck valve is a `gpm` reading that's high but not impossible. And the flatline sat inside a window where the model had already found plenty of other structure to describe.
-
-This is the case for the digital twin. In a previous post we ran a second copy of the same simulation with no faults injected, writing to its own container. Subtract the twin from the actual and every one of those misses becomes a visible divergence: a derate is a persistent efficiency gap, a flatline is one series frozen while the other moves, a stuck valve is `gpm` diverging from the modeled demand. Same model, same prompt, but the input is the residual instead of the raw series. That's the version that turns "isn't it neat" into something you'd run in production, and it's where we're headed next.
+One thing all three have in common: whenever a model had to write GridDB SQL on its own, time bucketing is where it went wrong. That's exactly the part a skill can fix once for every client.
 
 ## Conclusion
 
-The whole thing is one SQL query over the GridDB Cloud Web API, one prompt, and about 150 lines of Python. From nothing but bucketed numbers, the model reconstructed the plant's operating schedule, correctly identified a burner running at its limit under peak load, and caught a burner failure to within five minutes. For a first-pass analysis of unfamiliar time-series data, that's a lot of signal for very little setup.
+And with that, we have an AI agent that can query GridDB Cloud straight from VS Code or Claude Code with just a few lines of config. It's a huge step up from our previous attempts, and with the skill installed, the model actually knows how to talk to GridDB instead of guessing.
+
+If you want to try it out yourself, the MCP server can be found here: https://github.com/griddb/mcp_server. The skill is just one markdown file, so feel free to grab it and tweak it for your own tables.
+
+TODO: link to the skill
