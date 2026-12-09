@@ -2,10 +2,7 @@
 
 ## Introduction
 
-In this article, we will be connecting the brand new official GridDB MCP server to a GridDB Cloud instance so that an AI agent can query your data directly. This is actually our third go at putting an LLM in front of GridDB. We previously used Azure AI Foundry to analyze GridDB Cloud data pulled via the Web API, and after that we got GridDB working inside of Chat2DB with a local model. Those can be found here:
-
-TODO: links to the Foundry and Chat2DB posts
-
+In this article, we will be connecting the brand new official GridDB MCP server to a GridDB Cloud instance so that an AI agent can query your data directly. This is actually our third go at putting an LLM in front of GridDB. We previously used Azure AI Foundry to analyze GridDB Cloud data pulled via the Web API, and after that we got GridDB working inside of Chat2DB with a local model.
 This time around, the model can explore the schema, write its own SQL, run it against GridDB Cloud, and read back the results, all from inside of VS Code or Claude Code. We will go over the setup (which has a couple of quirks for GridDB Cloud), run some queries, look at where the model trips up on GridDB's SQL dialect, and then fix that with a small agent skill.
 
 ## What is MCP?
@@ -98,6 +95,8 @@ Once that's saved, open up Copilot Chat, switch it to **Agent** mode, and the gr
 
 ![Copilot Chat in Agent mode](images/copilot-agent.png)
 
+NOTE: I first tried this on the free tier of GitHub Copilot, and the chat kept crashing with errors. We confirmed this isn't a GridDB or MCP server problem; it's a limitation of the Copilot Free plan. If you run into the same thing, switch to a paid model. I used Claude Code with a paid Claude plan and had no issues.
+
 ### Claude Code
 
 For Claude Code, it's just one command, run from inside of the `mcp_server` folder:
@@ -181,31 +180,25 @@ A much nicer option is an agent skill. A skill is just a `SKILL.md` file with a 
 
 I tested every rule against a live GridDB instance, and a couple of them surprised me. For example, the docs show `GROUP BY RANGE ts` without parentheses, but GridDB 5.9 rejects it. Another one: inside of a `GROUP BY RANGE` query, if you wrap the time column in a function, you get back some random row's timestamp instead of the start of the bucket.
 
-TODO: confirm the skill's examples on Cloud
-
 To install it, drop the folder into your skills directory. Claude Code reads `~/.claude/skills/`, and VS Code's Copilot agent [reads that same folder](https://code.visualstudio.com/docs/copilot/customization/agent-skills), along with `~/.copilot/skills/` and `.github/skills/` inside of a project:
 
 ```text
 ~/.claude/skills/griddb-sql/SKILL.md
 ```
 
-TODO: link to the skill file on GitHub
-
-With the skill installed, I asked the exact same hourly question again:
-
-TODO: screenshot of the hourly question with the skill
+The `SKILL.md` file is included with the source code for this blog, so feel free to grab it.
 
 ## How Does This Compare to Foundry and Chat2DB?
 
-Since this is our third attempt at this, let's take a quick look at how they all stack up.
+Since this is our third attempt at this, let's take a quick look at how they all stack up. The biggest difference really comes down to who decides what data gets looked at.
 
-With **Azure AI Foundry**, the LLM never touched GridDB at all. Our own Python script pulled the data through the GridDB Cloud Web API, bucketed it, and handed it to the model for analysis. That works great for a fixed, repeatable analysis, but you can't really just ask it a new question.
+With **Azure AI Foundry**, the LLM never touched GridDB at all. Our own Python script decided what data to pull through the GridDB Cloud Web API, bucketed it, and only then handed it over to the model. That means you either pull all of the data out of GridDB up front, or you hard-code the specific queries ahead of time. The model can only analyze what the script gives it, so asking a new question means going back and changing the code.
 
-With **Chat2DB**, the model did write its own SQL, but GridDB isn't supported out of the box, so we had to patch in our own driver entry. We also ran the model locally (gpt-oss:20b), and while it got most of our test questions right, it confidently got the time-bucketed one wrong.
+With **Chat2DB**, the model did write its own SQL, so it was already deciding what to query. But GridDB isn't supported out of the box, so we had to patch in our own driver entry, and our local model (gpt-oss:20b) confidently got the time-bucketed question wrong.
 
-With the **MCP server**, the model gets direct access to GridDB Cloud over JDBC and works from whatever editor you already use. The big difference is that it can see its own errors and try again, which is how it eventually got to the right answer even without any GridDB knowledge.
+With the **MCP server**, the AI decides what data it needs. It looks up the tables, picks the columns and time ranges, writes the query, and GridDB does the filtering and aggregating, so only the results get sent back to the model. If a query fails, it reads the error and tries again. And since it's MCP, it works from whatever editor you already use.
 
-TODO: final results for each
+NOTE: the model can still choose to pull every row and crunch the numbers itself (Copilot tried exactly that in the section above). That's one more reason the skill pushes it to do the math in SQL.
 
 One thing all three have in common: whenever a model had to write GridDB SQL on its own, time bucketing is where it went wrong. That's exactly the part a skill can fix once for every client.
 
@@ -214,5 +207,3 @@ One thing all three have in common: whenever a model had to write GridDB SQL on 
 And with that, we have an AI agent that can query GridDB Cloud straight from VS Code or Claude Code with just a few lines of config. It's a huge step up from our previous attempts, and with the skill installed, the model actually knows how to talk to GridDB instead of guessing.
 
 If you want to try it out yourself, the MCP server can be found here: https://github.com/griddb/mcp_server. The skill is just one markdown file, so feel free to grab it and tweak it for your own tables.
-
-TODO: link to the skill
