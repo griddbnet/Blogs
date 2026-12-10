@@ -1,12 +1,14 @@
 # GridDB Cloud v3.3: Free Plan on Azure Marketplace, GridDB 6.0, and Columnar Indexes
 
-GridDB Cloud v3.3 is out, and it brings a few changes worth walking through. The Free plan now lives on the Azure Marketplace with no time limit, and the database engine underneath has been upgraded to GridDB 6.0 (Enterprise Edition only for now), which adds a new columnar index type for analytical queries. You can also now carry over your Free plan to a Pay-As-You-Go like a demo game save -- cool!
+GridDB Cloud v3.3 is out, and it brings a few changes worth walking through. The Free plan now lives on the Azure Marketplace with no time limit, and the database engine underneath has been upgraded to GridDB 6.0, which adds a new columnar index type for analytical queries.
 
-In this post, we will sign up for the new Free plan, go over a few first-time setup gotchas, connect with both the Web API and the native Java client, test columnar indexes on real IoT data, and finally upgrade from Free to Pay-As-You-Go.
+In this post, we will sign up for the new Free plan, go over a few first-time setup gotchas, connect with both the Web API and the native Java client, test columnar indexes on a 10.5 million row table (where a query went from about 4 minutes to about 1 second), and finally upgrade from Free to Pay-As-You-Go.
+
+Let's begin.
 
 ## Signing Up for the Free Plan
 
-Previously, you signed up for the GridDB Cloud Free plan directly through Toshiba. With v3.3, signup goes through the Azure Marketplace like the paid plans, which you can find here: [https://marketplace.microsoft.com/en-us/product/2812187.griddb_cloud_payasyougo?tab=PlansAndPrice](https://marketplace.microsoft.com/en-us/product/2812187.griddb_cloud_payasyougo?tab=PlansAndPrice). Once Azure finishes provisioning, click **Open SaaS Account on publisher's site** to finish setting up your account.
+Previously, you signed up for the GridDB Cloud Free plan directly through Toshiba. With v3.3, signup goes through the Azure Marketplace like the paid plans. Search for GridDB Cloud in the Marketplace, pick the **Free** plan, and subscribe. Once Azure finishes provisioning, click **Open SaaS Account on publisher's site** to finish setting up your account.
 
 ![Free and Pay-As-You-Go plans in the Azure Marketplace](images/01-free-plan-options.png)
 
@@ -21,7 +23,7 @@ Note: there is no option to migrate data from another instance during Free plan 
 
 ## First-Time Setup Gotchas
 
-Before connecting anything, you need to whitelist your IP address and create a database user.
+Before connecting anything, you need to whitelist your IP address and create a database user. There are a few rough edges here that can cost you some time, so let's go through them.
 
 ### 1. Whitelisting Your IP Address
 
@@ -68,7 +70,7 @@ A new database user has no access to any database. Open the user from the list, 
 
 ## Connecting to GridDB Cloud
 
-With setup done, let's make sure we can actually connect and use the database.
+With setup done, let's make sure we can actually talk to the database.
 
 ### Web API
 
@@ -98,8 +100,6 @@ Here is the big one: the native client works on the Free plan. The old Free plan
 You will need the Enterprise Edition client libraries, which you can download from the help section of the management portal. They come as RPMs. If you are not on a RHEL-based distro, you can extract them with `bsdtar` (or `rpm2cpio`):
 
 ```bash
-# I was on cachyOS when I ran this, so I used bsdtar.
-# if you are on ubuntu, you will likely use rpm2cpio
 $ bsdtar -xf griddb-ee-java-lib-*.rpm
 $ ls usr/share/java/
 ```
@@ -224,105 +224,149 @@ SELECT * FROM "#index_info" WHERE TABLE_NAME = 'kaggle';
 
 ![#index_info showing idx_col as a COLUMNAR index](images/10-index-info-columnar.png)
 
-### Test 1: A Small, Narrow Table
+### Building a Test Table
 
-For data, I used the [Environmental Sensor Telemetry](https://www.kaggle.com/) dataset from Kaggle, ingested with the CLI tool into a time series container named `kaggle`. It has 9 columns (`ts`, `device`, `co`, `humidity`, `light`, `lpg`, `motion`, `smoke`, `temp`) and 329,314 rows.
+Toshiba's own [GridDB V6 page](https://www.global.toshiba/jp/products-solutions/ai-iot/griddb/product/griddbv6.html) shows an aggregation over 10 billion rows of factory IoT data dropping from about 2,900 seconds to about 41 seconds. Columnar indexes shine on exactly that kind of data: wide tables with lots of rows, where a query only needs a few columns. So let's build one, and use the same query shape as their benchmark: a `SUM` of a few columns over a time range.
+
+For the raw data, I used the [Environmental Sensor Telemetry](https://www.kaggle.com/) dataset from Kaggle, ingested with the CLI tool into a time series container named `kaggle` (329,314 rows).
 
 ![Schema of the kaggle container](images/07-kaggle-schema.png)
 
-The test query aggregates 4 of the 9 columns:
+Rather than pushing millions of rows over the network, we can build the big table on the server with SQL. First, a table with 150 `DOUBLE` columns:
 
 ```sql
-SELECT device, AVG(temp), AVG(humidity), MAX(co), COUNT(*) FROM kaggle GROUP BY device;
-```
-
-To get server-side numbers without the Web API round trip, I ran it with `EXPLAIN ANALYZE` in the portal's query editor, once without the index and once with it. Here are the numbers from the scan step of the profile:
-
-| | No index | Columnar index |
-|---|---|---|
-| Scan type | `SCAN_CONTAINER_FULL` | `SCAN_CONTAINER_COLUMN` |
-| dataStoreAccess | 42,467,328 | 2,818,048 |
-| memoryUse | 1,241,656 | 42,514,992 |
-| Scan time | 28 ms | 41 ms |
-
-![EXPLAIN ANALYZE output in the query editor](images/11-explain-analyze-profile.png)
-
-The profile confirms the index was used (`SCAN_CONTAINER_COLUMN`, with `idx_col` listed under `columnar`), and it read about 15x less data. And yet, the query was slower. At this size, the whole table already sits comfortably in memory, so reading less data barely saves anything, while the columnar scan uses far more working memory to do its job.
-
-### Test 2: A Large, Wide Table
-
-To give the columnar index a fair shot, we need a table that plays to its strengths: lots of columns, lots of rows, and a query that only touches a few of them. Rather than pushing millions of rows over the network, we can build it on the server with SQL.
-
-First, a table with 50 `DOUBLE` columns:
-
-```sql
-CREATE TABLE wide (ts TIMESTAMP PRIMARY KEY, device STRING, c01 DOUBLE, c02 DOUBLE, ..., c50 DOUBLE) USING TIMESERIES;
+CREATE TABLE wide150 (ts TIMESTAMP PRIMARY KEY, device STRING, c001 DOUBLE, c002 DOUBLE, ..., c150 DOUBLE) USING TIMESERIES;
 ```
 
 Then fill it from the Kaggle data, computing each column from one of the real sensor readings:
 
 ```sql
-INSERT INTO wide SELECT ts, device, temp * 1.01 + 1, humidity * 1.02 + 2, co * 1.03 + 3, ... FROM kaggle;
+INSERT INTO wide150 SELECT ts, device, temp * 1.001 + 1, humidity * 1.002 + 2, co * 1.003 + 3, ... FROM kaggle;
 ```
 
-And finally, double it a few times, shifting the timestamps forward each round so the row keys never collide:
+And finally, double it several times, shifting the timestamps forward each round so the row keys never collide:
 
 ```sql
-INSERT INTO wide SELECT TIMESTAMP_ADD(DAY, ts, 10), device, c01, c02, ..., c50 FROM wide;
-INSERT INTO wide SELECT TIMESTAMP_ADD(DAY, ts, 20), device, c01, c02, ..., c50 FROM wide;
-INSERT INTO wide SELECT TIMESTAMP_ADD(DAY, ts, 40), device, c01, c02, ..., c50 FROM wide;
-INSERT INTO wide SELECT TIMESTAMP_ADD(DAY, ts, 80), device, c01, c02, ..., c50 FROM wide;
+INSERT INTO wide150 SELECT TIMESTAMP_ADD(DAY, ts, 10), device, c001, c002, ..., c150 FROM wide150;
+INSERT INTO wide150 SELECT TIMESTAMP_ADD(DAY, ts, 20), device, c001, c002, ..., c150 FROM wide150;
+-- ...and so on, doubling the shift each time (40, 80, 160 days)
 ```
 
-That leaves us with 5,269,024 rows across 52 columns. The last doubling alone took about 26 seconds.
+That leaves us with 10,538,048 rows across 152 columns, which takes up about 9.65 GB on disk. This ran on the same instance after upgrading it to Pay-As-You-Go (covered at the end of this post), for the extra storage headroom.
 
-![The final doubling INSERT adding 2,634,512 rows](images/12-wide-doubling-insert.png)
- The test query reads just 2 of the 50 data columns:
+![wide150 with 10,538,048 rows](images/22-wide150-row-count.png)
+
+### Gotchas When Building Big Tables in the Portal
+
+A few things tripped me up here, so they are worth knowing before you try this yourself.
+
+**A long query can show an error while it keeps running.** The bigger `INSERT ... SELECT` statements came back with "An internal server error occurred" and were marked as a failure in Query History.
+
+![An INSERT reported as a failure](images/27-insert-internal-server-error.png)
+
+But the query was still running on the server, and it showed up under **Running Queries** until it finished successfully:
+
+![The same INSERT still running](images/21-running-queries-insert.png)
+
+Before re-running anything that "failed", check Running Queries and the row count. Re-running a doubling `INSERT` that actually succeeded would quadruple your table.
+
+**The Count checkbox runs your query twice.** The query editor's **Count** option (on by default) wraps your query in `SELECT COUNT(*) FROM (...)` and runs it again to show the total row count. On a big table, that doubles the work. Untick it when working with large tables or timing anything.
+
+![The Count option's wrapper query in Running Queries](images/23-count-checkbox-wrapper-query.png)
+
+**The query editor runs one statement at a time.** Pasting two statements returns `SQL_COMPILE_UNSUPPORTED: Multiple SQL statement is not supported`.
+
+### Timing It with JDBC
+
+At this size, the full scan takes longer than the portal is willing to wait, so I timed the query over JDBC instead. You need `gridstore-jdbc.jar` plus `gridstore-advanced.jar` (for SSL) from the same client library bundle; mixing versions gets you an error about `sslMode` needing an extra library. Here is a small program that runs a query a few times and prints how long each run took:
+
+```java
+// Bench.java
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
+import java.sql.*;
+
+public class Bench {
+    static String env(String k) {
+        String v = System.getenv(k);
+        if (v == null || v.isEmpty()) throw new IllegalStateException("Missing env var: " + k);
+        return v;
+    }
+
+    public static void main(String[] args) throws Exception {
+        int runs = args.length > 0 ? Integer.parseInt(args[0]) : 3;
+        String sql = "SELECT SUM(c007), SUM(c075), SUM(c143) FROM wide150 "
+                   + "WHERE ts BETWEEN TIMESTAMP('2020-01-01T00:00:00Z') AND TIMESTAMP('2030-01-01T00:00:00Z')";
+
+        String url = "jdbc:gs:///" + env("GRIDDB_CLUSTER") + "/" + env("GRIDDB_DB")
+                + "?notificationProvider=" + URLEncoder.encode(env("GRIDDB_PROVIDER"), StandardCharsets.UTF_8)
+                + "&sslMode=PREFERRED&connectionRoute=PUBLIC";
+
+        Class.forName("com.toshiba.mwcloud.gs.sql.Driver");
+        try (Connection conn = DriverManager.getConnection(url, env("GRIDDB_USER"), env("GRIDDB_PASS"))) {
+            for (int i = 1; i <= runs; i++) {
+                try (Statement st = conn.createStatement()) {
+                    st.setQueryTimeout(0);
+                    long t0 = System.nanoTime();
+                    try (ResultSet rs = st.executeQuery(sql)) {
+                        while (rs.next()) { }
+                    }
+                    System.out.printf("Run %d: %,d ms%n", i, (System.nanoTime() - t0) / 1_000_000);
+                }
+            }
+        }
+    }
+}
+```
+
+Note that the provider URL has to be URL-encoded when it goes into the JDBC URL. It uses the same environment variables as the earlier `Main.java`, and runs the same way:
+
+```bash
+$ java -cp "lib/*" Bench.java 3
+```
+
+### Results
+
+First, the baseline with no index, then the same query after creating the columnar index on just the columns it uses:
 
 ```sql
-SELECT device, AVG(c07), MAX(c33), COUNT(*) FROM wide GROUP BY device;
+CREATE INDEX idx_w150 ON wide150 USING COLUMNAR (ts, c007, c075, c143) ASYNC;
 ```
 
-And the index:
+With `ASYNC`, the build runs in the background, and you can watch its progress in the `#background_info` metatable:
 
-```sql
-CREATE INDEX idx_wide ON wide USING COLUMNAR (device, c07, c33);
-```
+![Columnar index build progress](images/24-columnar-build-progress.png)
 
-Here are the results:
+![idx_w150 confirmed in #index_info](images/25-index-info-wide150.png)
+
+And here are the numbers:
+
+![JDBC timing results without and with the columnar index](images/26-jdbc-bench-results.png)
 
 | | No index | Columnar index |
 |---|---|---|
-| Scan type | `SCAN_CONTAINER_FULL` | `SCAN_CONTAINER_COLUMN` |
-| dataStoreAccess | 3,016,556,544 | 37,158,912 |
-| memoryUse | 1,241,656 | 37,258,848 |
-| Scan time | 606 ms | 523 ms |
-| Query time (portal) | 932 ms | 779 ms |
+| Run 1 | 234,703 ms | 1,565 ms |
+| Run 2 | 64,586 ms | 1,276 ms |
+| Run 3 | 368,631 ms | 1,270 ms |
+| Median | 234.7 s | 1.28 s |
 
-![Wide query without the index: 932 ms](images/13-wide-query-no-index.png)
+That is roughly **184x faster** comparing medians, and still about 41x faster comparing the slowest indexed run against the fastest full scan. All six runs returned identical sums.
 
-![Wide query with the columnar index: 779 ms](images/14-wide-query-columnar.png)
+`EXPLAIN ANALYZE` in the portal confirms the index did the work: the scan step shows `SCAN_CONTAINER_COLUMN` reading 81 columnar segments of `idx_w150`, with a scan time of 1,102 ms, 82,509,824 for `dataStoreAccess`, and about 40 MB of working memory. That lines up with the roughly 1.3 seconds JDBC measured once the network round trip is added.
 
-This time the columnar index wins. It read about 81x less data, and the query ran about 16% faster end to end. These are single runs on a shared instance, so take the exact percentages with a grain of salt, but the profile numbers line up with the timings.
-
-It is also worth noting that the speedup is much smaller than the drop in data read. Even at 5 million rows, a lot of the work in this query is the aggregation itself, not reading from storage.
+The consistency is just as interesting as the speed. Without the index, the full scan swung anywhere from about one minute to six minutes depending on what happened to be in memory and what else was running on the shared cluster. With the index, every run landed between 1.3 and 1.6 seconds.
 
 ### What Does It Cost?
 
-- **Build time:** creating `idx_wide` on 5.27 million rows took about 37 seconds. For large tables, `ASYNC` is your friend.
-- **Disk:** the 3-column index raised disk usage on the 10 GB Free instance from 17.35% to 17.51%, or roughly 16 MB.
-
-![Disk usage before the index](images/15-disk-before-index.png)
-
-![Disk usage after the index](images/16-disk-after-index.png)
-
-- **Memory:** queries using the index needed around 37 to 42 MB of working memory in both tests, versus about 1.2 MB for a full scan.
+- **Build time:** building `idx_w150` on 10.5 million rows took several minutes. For large tables, use `ASYNC` and keep an eye on `#background_info`.
+- **Disk:** columnar indexes are compressed and cheap to store. They only cover the columns you choose.
+- **Memory:** queries using the index needed about 40 MB of working memory.
 
 ### Takeaways
 
-- Columnar indexes pay off on wide tables with many rows, where queries only touch a few columns.
-- On small or narrow tables, they can make queries slower.
-- They are cheap on disk, but you need to create and verify them through SQL, since the portal does not show them.
+- Columnar indexes are built for wide tables with many rows, where queries only touch a few columns. On that kind of workload, our test query went from minutes to about a second.
+- They are easy to add: one `CREATE INDEX ... USING COLUMNAR` statement, no changes to your queries.
+- You need to create and verify them through SQL, since the portal does not show them.
 - According to the GridDB Cloud release notes, columnar indexes are not included in export/import or the data migration service, so you will need to recreate them after moving data.
 
 ## Upgrading from Free to Pay-As-You-Go
@@ -355,4 +399,4 @@ Note: treat the upgrade as one-way. I tried changing the plan back to Free after
 
 ## Conclusion
 
-And with that, we have covered the main changes in GridDB Cloud v3.3: a Free plan with no time limit on the Azure Marketplace, native client access on that Free plan, GridDB 6.0 columnar indexes, and a painless upgrade path when you need more room. If you have a wide table full of sensor data and a lot of aggregation queries, give columnar indexes a try and let the `EXPLAIN ANALYZE` output tell you if they are worth it.
+And with that, we have covered the main changes in GridDB Cloud v3.3: a Free plan with no time limit on the Azure Marketplace, native client access on that Free plan, GridDB 6.0 columnar indexes, and a painless upgrade path when you need more room. If you have a wide table full of sensor data and aggregation queries that take minutes, a one-line `CREATE INDEX ... USING COLUMNAR` might bring them down to about a second. Just test it on your own data first.
