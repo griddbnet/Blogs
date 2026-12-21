@@ -1,6 +1,6 @@
 # GridDB Cloud v3.3: Free Plan on Azure Marketplace, GridDB 6.0, and Columnar Indexes
 
-GridDB Cloud v3.3 is out, and it brings a few changes worth walking through. The Free plan now lives on the Azure Marketplace with no time limit, and the database engine underneath has been upgraded to GridDB 6.0, which adds a new columnar index type for analytical queries.
+GridDB Cloud v3.3 is out, and it brings a few changes worth walking through. The Free plan now lives on the Azure Marketplace with no time limit (terms and conditions apply), and the database engine underneath has been upgraded to GridDB 6.0, which adds a new columnar index type for analytical queries.
 
 In this post, we will sign up for the new Free plan, go over a few first-time setup gotchas, connect with both the Web API and the native Java client, test columnar indexes on a 10.5 million row table (where a query went from about 4 minutes to about 1 second), and finally upgrade from Free to Pay-As-You-Go.
 
@@ -18,6 +18,9 @@ Here is what the Free plan gives you:
 - Up to 10 GB of storage
 - Up to 3,000 DB requests per 10 minutes
 - No predetermined expiration date
+
+If you're new to Azure, you can try all of this at little to no cost. A new Azure free account comes with a $200 credit to use within 30 days. The credit can't be used on Marketplace offers, and Azure requires a pay-as-you-go account for Marketplace purchases, so expect to upgrade your account (with a card on file) before subscribing to the GridDB Cloud Free plan. The Free plan itself is still $0, and any remaining credit carries over, so you can put it toward an Azure VM to host your app. You can also skip the VM and connect straight from your local machine, which is what we do in this post. If you do create a VM, shut it down or delete it when you're finished, since usage beyond your credit is billed to your card.
+
 
 Note: there is no option to migrate data from another instance during Free plan signup. If you are coming from an older GridDB Cloud Free instance, plan on moving your data yourself (the GridDB Cloud CLI is handy for this).
 
@@ -343,12 +346,16 @@ And here are the numbers:
 
 ![JDBC timing results without and with the columnar index](images/26-jdbc-bench-results.png)
 
+![graph](images/184x_faster.png)
+
 | | No index | Columnar index |
 |---|---|---|
 | Run 1 | 234,703 ms | 1,565 ms |
 | Run 2 | 64,586 ms | 1,276 ms |
 | Run 3 | 368,631 ms | 1,270 ms |
 | Median | 234.7 s | 1.28 s |
+
+![graph](images/184x_faster_medians.png)
 
 That is roughly **184x faster** comparing medians, and still about 41x faster comparing the slowest indexed run against the fastest full scan. All six runs returned identical sums.
 
